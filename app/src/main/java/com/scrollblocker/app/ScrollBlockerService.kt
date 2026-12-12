@@ -2,16 +2,17 @@ package com.scrollblocker.app
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
- * Watches Instagram and YouTube. When the Reels / Shorts full-screen feed is on screen,
- * it presses Back so you land on the normal home screen instead.
+ * Watches Instagram and YouTube. When the full-screen Reels / Shorts feed is showing,
+ * it taps the app's own Home tab, so the app itself never closes.
  */
 class ScrollBlockerService : AccessibilityService() {
 
-    private var lastBlockAt = 0L
+    private var lastActionAt = 0L
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString() ?: return
@@ -21,70 +22,87 @@ class ScrollBlockerService : AccessibilityService() {
         if (root.packageName?.toString() != pkg) return
 
         val inShortFeed = if (pkg == INSTAGRAM) isReels(root) else isShorts(root)
-        if (inShortFeed) blockNow()
+        if (inShortFeed) goHome(root, pkg)
     }
 
     override fun onInterrupt() = Unit
 
-    // ---- Instagram -------------------------------------------------------------------
+    // ---- Detection -------------------------------------------------------------------
 
-    private fun isReels(root: AccessibilityNodeInfo): Boolean {
-        // 1) The Reels pager is visible
-        if (anyVisible(root, INSTAGRAM_REELS_IDS)) return true
+    private fun isReels(root: AccessibilityNodeInfo): Boolean =
+        anyBigVisible(root, INSTAGRAM_REELS_IDS) || selectedBottomTab(root, "reels")
 
-        // 2) The "Reels" bottom tab is the selected one
-        if (selectedTabNamed(root, "reels")) return true
+    private fun isShorts(root: AccessibilityNodeInfo): Boolean =
+        anyBigVisible(root, YOUTUBE_SHORTS_IDS) || selectedBottomTab(root, "shorts")
 
-        return false
-    }
-
-    // ---- YouTube ---------------------------------------------------------------------
-
-    private fun isShorts(root: AccessibilityNodeInfo): Boolean {
-        // 1) The Shorts player is visible
-        if (anyVisible(root, YOUTUBE_SHORTS_IDS)) return true
-
-        // 2) The "Shorts" bottom tab is the selected one
-        if (selectedTabNamed(root, "shorts")) return true
-
-        return false
-    }
-
-    // ---- Helpers ---------------------------------------------------------------------
-
-    private fun anyVisible(root: AccessibilityNodeInfo, ids: List<String>): Boolean {
+    /** A known Reels/Shorts view that is on screen and covers at least half the screen height. */
+    private fun anyBigVisible(root: AccessibilityNodeInfo, ids: List<String>): Boolean {
+        val h = resources.displayMetrics.heightPixels
         for (id in ids) {
-            val nodes = root.findAccessibilityNodeInfosByViewId(id)
-            if (nodes.any { it.isVisibleToUser }) return true
+            for (n in root.findAccessibilityNodeInfosByViewId(id)) {
+                if (!n.isVisibleToUser) continue
+                val r = Rect()
+                n.getBoundsInScreen(r)
+                if (r.height() > h * 0.5) return true
+            }
         }
         return false
     }
 
-    /** Looks (bounded depth) for a selected node whose label is exactly [name] (e.g. "Reels"). */
-    private fun selectedTabNamed(node: AccessibilityNodeInfo?, name: String, depth: Int = 0): Boolean {
+    /** The bottom navigation tab with this label is the selected one (ignores tabs elsewhere, e.g. on profiles). */
+    private fun selectedBottomTab(node: AccessibilityNodeInfo?, name: String, depth: Int = 0): Boolean {
         if (node == null || depth > MAX_DEPTH) return false
 
         if (node.isSelected) {
             val label = (node.contentDescription ?: node.text)?.toString()?.trim()?.lowercase()
             if (label != null && (label == name || label.startsWith("$name,") || label.startsWith("$name tab"))) {
-                return true
+                val r = Rect()
+                node.getBoundsInScreen(r)
+                if (r.centerY() > resources.displayMetrics.heightPixels * 0.75) return true
             }
         }
         for (i in 0 until node.childCount) {
-            if (selectedTabNamed(node.getChild(i), name, depth + 1)) return true
+            if (selectedBottomTab(node.getChild(i), name, depth + 1)) return true
         }
         return false
     }
 
-    private fun blockNow() {
+    // ---- Action: tap Home --------------------------------------------------------------
+
+    private fun goHome(root: AccessibilityNodeInfo, pkg: String) {
         val now = System.currentTimeMillis()
-        if (now - lastBlockAt < COOLDOWN_MS) return
-        lastBlockAt = now
+        if (now - lastActionAt < COOLDOWN_MS) return
 
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        val home = findHomeTab(root, pkg) ?: return
+        lastActionAt = now
 
-        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        prefs.edit().putInt(KEY_COUNT, prefs.getInt(KEY_COUNT, 0) + 1).apply()
+        if (clickNode(home)) {
+            val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            prefs.edit().putInt(KEY_COUNT, prefs.getInt(KEY_COUNT, 0) + 1).apply()
+        }
+    }
+
+    private fun findHomeTab(root: AccessibilityNodeInfo, pkg: String): AccessibilityNodeInfo? {
+        if (pkg == INSTAGRAM) {
+            root.findAccessibilityNodeInfosByViewId("$INSTAGRAM:id/feed_tab").firstOrNull()?.let { return it }
+        }
+        val h = resources.displayMetrics.heightPixels
+        return root.findAccessibilityNodeInfosByText("Home").firstOrNull { n ->
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            r.centerY() > h * 0.75
+        }
+    }
+
+    private fun clickNode(start: AccessibilityNodeInfo): Boolean {
+        var n: AccessibilityNodeInfo? = start
+        var hops = 0
+        while (n != null && hops < 6) {
+            if (n.isClickable) return n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            n = n.parent
+            hops++
+        }
+        return false
     }
 
     companion object {
@@ -94,24 +112,20 @@ class ScrollBlockerService : AccessibilityService() {
         private const val INSTAGRAM = "com.instagram.android"
         private const val YOUTUBE = "com.google.android.youtube"
 
-        private const val COOLDOWN_MS = 700L
+        private const val COOLDOWN_MS = 1200L
         private const val MAX_DEPTH = 25
 
-        // View IDs can change when the apps update. If blocking stops working after an
-        // update, add the new IDs here (inspect them with Android Studio's Layout Inspector
-        // or `uiautomatorviewer`). The "selected tab" check above works as a backup.
+        // View IDs can change when the apps update. The "selected bottom tab" check is the backup.
         private val INSTAGRAM_REELS_IDS = listOf(
             "com.instagram.android:id/clips_viewer_view_pager",
             "com.instagram.android:id/clips_viewer_fragment_container",
             "com.instagram.android:id/root_clips_layout",
-            "com.instagram.android:id/clips_swipe_refresh_container",
         )
 
         private val YOUTUBE_SHORTS_IDS = listOf(
             "com.google.android.youtube:id/reel_recycler",
             "com.google.android.youtube:id/reel_player_page_container",
             "com.google.android.youtube:id/reel_watch_fragment_root",
-            "com.google.android.youtube:id/shorts_container",
         )
     }
 }
