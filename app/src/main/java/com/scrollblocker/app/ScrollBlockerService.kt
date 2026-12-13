@@ -33,6 +33,15 @@ class ScrollBlockerService : AccessibilityService() {
         if (pkg != INSTAGRAM) clearCovers()
         if (pkg != INSTAGRAM && pkg != YOUTUBE && pkg != SNAPCHAT) return
 
+        // Snapchat: the moment the Spotlight tab is tapped, go to Chat instead
+        if (pkg == SNAPCHAT && event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            val src = event.source
+            if (src != null && labelHas(src, "spotlight", 3)) {
+                rootInActiveWindow?.let { leaveSpotlight(it) }
+                return
+            }
+        }
+
         val now = System.currentTimeMillis()
         if (now - lastScanAt < SCAN_INTERVAL_MS) return
         lastScanAt = now
@@ -62,7 +71,7 @@ class ScrollBlockerService : AccessibilityService() {
                 }
             }
             SNAPCHAT -> {
-                if (selectedBottomTab(root, "spotlight")) leaveSpotlight(root)
+                if (selectedBottomTab(root, "spotlight", loose = true)) leaveSpotlight(root)
             }
         }
     }
@@ -91,19 +100,36 @@ class ScrollBlockerService : AccessibilityService() {
         return false
     }
 
-    private fun selectedBottomTab(node: AccessibilityNodeInfo?, name: String, depth: Int = 0): Boolean {
+    private fun selectedBottomTab(
+        node: AccessibilityNodeInfo?, name: String, depth: Int = 0, loose: Boolean = false
+    ): Boolean {
         if (node == null || depth > MAX_DEPTH) return false
 
-        if (node.isSelected) {
+        if (node.isSelected || (loose && node.isChecked)) {
             val label = (node.contentDescription ?: node.text)?.toString()?.trim()?.lowercase()
-            if (label != null && (label == name || label.startsWith("$name,") || label.startsWith("$name tab"))) {
+            val match = label != null &&
+                (label == name || label.startsWith("$name,") || label.startsWith("$name tab") ||
+                    (loose && label.contains(name)))
+            if (match) {
                 val r = Rect()
                 node.getBoundsInScreen(r)
                 if (r.centerY() > resources.displayMetrics.heightPixels * 0.75) return true
             }
         }
         for (i in 0 until node.childCount) {
-            if (selectedBottomTab(node.getChild(i), name, depth + 1)) return true
+            if (selectedBottomTab(node.getChild(i), name, depth + 1, loose)) return true
+        }
+        return false
+    }
+
+    /** True if this node, or one of its children (up to [levels] deep), is labelled with [word]. */
+    private fun labelHas(node: AccessibilityNodeInfo?, word: String, levels: Int): Boolean {
+        if (node == null) return false
+        val label = (node.contentDescription ?: node.text)?.toString()?.lowercase()
+        if (label != null && label.contains(word)) return true
+        if (levels <= 0) return false
+        for (i in 0 until node.childCount) {
+            if (labelHas(node.getChild(i), word, levels - 1)) return true
         }
         return false
     }
